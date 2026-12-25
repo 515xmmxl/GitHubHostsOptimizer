@@ -1,0 +1,124 @@
+name: 发布版本
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号（如 1.0.0 或 v1.0.0，留空自动递增补丁号）'
+        required: false
+        type: string
+
+concurrency:
+  group: githubhostsoptimizer-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: 确定版本标签
+        id: version
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:EVENT_NAME -eq 'push') {
+            $tag = $env:REF_NAME
+          } else {
+            $raw = "$($env:REQUESTED_VERSION)".Trim().TrimStart('v')
+            if (-not $raw) {
+              # 取已有稳定版本标签的最高补丁号 +1
+              $tags = @(git tag --list 'v*' | Where-Object { $_ -match '^v\d+\.\d+\.\d+$' })
+              if ($tags.Count -eq 0) {
+                $raw = '1.0.0'
+              } else {
+                $latest = $tags | Sort-Object { [version]($_.TrimStart('v')) } | Select-Object -Last 1
+                $ver = [version]($latest.TrimStart('v'))
+                $raw = '{0}.{1}.{2}' -f $ver.Major, $ver.Minor, ($ver.Build + 1)
+              }
+            }
+            $tag = "v$raw"
+          }
+          if ($tag -notmatch '^v\d+\.\d+\.\d+$') {
+            throw "版本标签格式错误：$tag，应为 vX.Y.Z"
+          }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "version=$($tag.Substring(1))" >> $env:GITHUB_OUTPUT
+          Write-Host "本次发布版本：$tag"
+
+      - name: 校验版本未重复
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TAG: ${{ steps.version.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          # 已有同名 Release 时禁止重复发布，保证发布产物不可变
+          gh release view $env:TAG --json tagName 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            throw "已存在同名 Release $($env:TAG)，请使用新的版本号"
+          }
+          # 手动触发时标签也不能已存在，避免新版本挂到旧标签上
+          if ($env:EVENT_NAME -eq 'workflow_dispatch') {
+            git fetch --tags --force | Out-Null
+            git rev-parse -q --verify "refs/tags/$($env:TAG)" | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+              throw "标签 $($env:TAG) 已存在，请使用新的版本号"
+            }
+          }
+
+      - name: 安装 ps2exe
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+          Install-Module -Name ps2exe -RequiredVersion 1.0.18 -Scope CurrentUser -Force
+
+      - name: 打包 exe
+        shell: powershell
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $fileVersion = '{0}.0' -f $env:VERSION
+          Invoke-ps2exe -InputFile .\optimize-github-hosts.ps1 `
+            -OutputFile .\dist\GitHubHostsOptimizer.exe `
+            -RequireAdmin -Version $fileVersion
+          if (-not (Test-Path .\dist\GitHubHostsOptimizer.exe)) {
+            throw '打包失败：未生成 exe'
+          }
+
+      - name: 创建 Release
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TAG: ${{ steps.version.outputs.tag }}
+          TARGET_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $title = "GitHubHostsOptimizer $env:TAG"
+          if ($env:EVENT_NAME -eq 'push') {
+            gh release create $env:TAG .\dist\GitHubHostsOptimizer.exe --verify-tag --title $title --generate-notes
+          } else {
+            # 手动触发时标签尚不存在，由 gh 在目标提交上创建
+            gh release create $env:TAG .\dist\GitHubHostsOptimizer.exe --target $env:TARGET_SHA --title $title --generate-notes
+          }

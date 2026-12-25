@@ -104,6 +104,7 @@ jobs:
           $fileVersion = '{0}.0' -f $env:VERSION
           Invoke-ps2exe -InputFile .\optimize-github-hosts.ps1 `
             -OutputFile .\dist\GitHubHostsOptimizer.exe `
+            -IconFile .\assets\app.ico `
             -RequireAdmin -Version $fileVersion
           if (-not (Test-Path .\dist\GitHubHostsOptimizer.exe)) {
             throw '打包失败：未生成 exe'

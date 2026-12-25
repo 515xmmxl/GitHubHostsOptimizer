@@ -82,6 +82,8 @@ jobs:
               throw "标签 $($env:TAG) 已存在，请使用新的版本号"
             }
           }
+          # “未找到”会让 LASTEXITCODE 非零，显式归零避免 pwsh 步骤被误判失败
+          exit 0
 
       - name: 安装 ps2exe
         shell: powershell
@@ -90,6 +92,7 @@ jobs:
           [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
           Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
           Install-Module -Name ps2exe -RequiredVersion 1.0.18 -Scope CurrentUser -Force
+          Import-Module ps2exe -Force
 
       - name: 打包 exe
         shell: powershell

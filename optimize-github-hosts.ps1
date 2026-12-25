@@ -58,11 +58,140 @@ $RemoteHostsUrl = 'https://raw.hellogithub.com/hosts'
 # 单个 IP 的探测超时（秒）
 $ProbeTimeoutSec = 6
 
-# 单个 IP 探测次数，取最快的一次；网络抖动大时可调大
-$ProbeSamples = 1
+# 单个 IP 的探测轮数与最少成功次数；用于过滤瞬时抖动
+$ProbeSamples = 3
+$MinSuccess = 2
 
-# 计划任务执行间隔（分钟）；间隔过短容易触发限流，不建议小于 10
-$IntervalMinutes = 15
+# 首轮全量筛选后，每个域名进入复测的候选数量（另加当前 hosts 中的 IP）
+$ShortlistSize = 12
+
+# 新 IP 需要比当前 IP 快至少这个比例才切换（0.7 = 快 30% 以上）；
+# 当前 IP 仍然可用且没有明显更快的候选时保持不变
+$SwitchImprovementRatio = 0.7
+
+# 并发探测进程上限
+$MaxParallelProbes = 32
+
+# GitHub 官方 meta 接口，用于动态补充 web 入口候选 IP；拉取失败不影响主流程
+$MetaApiUrl = 'https://api.github.com/meta'
+
+# GitHub 官方 meta web 列表派生的内置兜底候选（/32 全部 + /28 网段基址）
+$MetaFallbackCandidates = @(
+    '20.205.243.166',
+    '20.205.243.161',
+    '20.87.245.0',
+    '20.87.245.2',
+    '4.237.22.38',
+    '4.237.22.36',
+    '4.228.31.150',
+    '4.228.31.144',
+    '20.207.73.82',
+    '20.207.73.81',
+    '20.27.177.113',
+    '20.27.177.119',
+    '20.200.245.247',
+    '20.200.245.244',
+    '20.175.192.147',
+    '20.233.83.145',
+    '20.233.83.148',
+    '20.29.134.23',
+    '20.29.134.22',
+    '20.199.39.232',
+    '20.217.135.5',
+    '20.217.135.1',
+    '4.225.11.194',
+    '4.225.11.199',
+    '20.250.119.67',
+    '4.208.26.197',
+    '4.208.26.193',
+    '20.26.156.215',
+    '20.26.156.213',
+    '172.182.252.133',
+    '172.182.252.130',
+    '4.249.131.164',
+    '48.202.248.40',
+    '48.204.201.5',
+    '20.247.166.64',
+    '20.6.7.16',
+    '57.155.223.240',
+    '4.196.32.112',
+    '4.195.217.80',
+    '4.187.247.160',
+    '4.186.157.192',
+    '135.235.149.144',
+    '20.27.163.208',
+    '4.149.173.80',
+    '172.194.155.208',
+    '48.200.82.112',
+    '48.202.10.80',
+    '172.194.218.192',
+    '172.139.64.112',
+    '48.202.91.176',
+    '57.166.80.144',
+    '20.64.190.224',
+    '172.130.201.80',
+    '4.225.187.240',
+    '172.130.153.16',
+    '172.130.45.112',
+    '4.225.189.240',
+    '172.130.18.192',
+    '172.130.99.48',
+    '74.161.79.192',
+    '4.163.8.144',
+    '20.208.89.80',
+    '20.208.91.0',
+    '74.161.57.176',
+    '134.112.58.160',
+    '134.112.42.64',
+    '20.215.35.144',
+    '20.215.35.192',
+    '20.215.35.208',
+    '134.112.58.144',
+    '20.215.35.176',
+    '20.215.35.160',
+    '134.112.58.176',
+    '9.235.100.0',
+    '4.232.238.192',
+    '9.235.30.16',
+    '9.235.83.0',
+    '4.232.238.80',
+    '9.235.30.32',
+    '172.213.77.160',
+    '9.235.28.112',
+    '4.232.238.208',
+    '4.207.215.240',
+    '4.209.112.0',
+    '4.209.111.112',
+    '74.158.248.0',
+    '20.26.58.32',
+    '20.26.68.64',
+    '4.159.108.160',
+    '4.234.31.32',
+    '4.159.197.192',
+    '4.234.31.128',
+    '4.158.254.48',
+    '4.234.47.112',
+    '20.254.76.112',
+    '4.149.56.144',
+    '4.236.95.112',
+    '20.169.109.160',
+    '20.172.24.160',
+    '134.33.86.160',
+    '172.134.53.0',
+    '172.131.120.80',
+    '172.134.120.128',
+    '172.170.96.144',
+    '40.121.125.208',
+    '40.121.125.32',
+    '40.121.125.192',
+    '40.121.125.176',
+    '40.121.125.144',
+    '40.121.125.160',
+    '40.121.125.128'
+)
+
+# 计划任务执行间隔（分钟）；探测已并行化，5 分钟可及时发现 IP 失效
+$IntervalMinutes = 5
 
 $HostsPath   = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
 $MarkerBegin = '# BEGIN GITHUB-OPTIMIZER'
@@ -93,50 +222,274 @@ function Test-IsAdmin {
     return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-function Test-IpEndpoint {
-    # 用 GET 请求探测：只要拿到 2xx/3xx 状态码即视为连通。
-    # 线路很慢时靠 --speed-limit 提前断开，避免整页下载导致超时误判。
-    param([string]$Domain, [string]$Ip)
-
-    $resolve = '{0}:443:{1}' -f $Domain, $Ip
-    $raw = & curl.exe -sS -m $ProbeTimeoutSec --speed-limit 512 --speed-time 3 `
-        --ssl-no-revoke --resolve $resolve -o NUL `
-        -w '%{http_code}|%{time_starttransfer}' "https://$Domain" 2>$null
-
-    if (-not $raw) { return $null }
-    $parts = ($raw -join '').Split('|')
-    if ($parts.Count -ne 2) { return $null }
-
-    $code = 0
-    $ttfb = 0.0
-    if (-not [int]::TryParse($parts[0], [ref]$code)) { return $null }
-    if (-not [double]::TryParse($parts[1], [ref]$ttfb)) { return $null }
-    if ($code -lt 200 -or $code -ge 400 -or $ttfb -le 0) { return $null }
-    return $ttfb
-}
-
-function Get-CandidateIps {
-    param([string]$Domain)
-
-    $list = New-Object System.Collections.Generic.List[string]
-    foreach ($ip in $StaticCandidates) { $list.Add($ip) }
-
-    # 远程源可能给出已失效的 IP，交给探测环节淘汰
+function Get-RemoteHostsMap {
+    # 拉取 GitHub520 维护的完整 hosts 源，解析为 域名 -> IP 列表；失败时返回空表
+    $map = @{}
     try {
         $remote = & curl.exe -sS -m 8 --ssl-no-revoke $RemoteHostsUrl 2>$null
-        $pattern = '^\s*(\d{1,3}(?:\.\d{1,3}){3})\s+' + [regex]::Escape($Domain) + '\s*$'
-        foreach ($line in ($remote -split "`n")) {
-            if ($line -match $pattern) { $list.Add($Matches[1]) }
+        if ($LASTEXITCODE -ne 0 -or -not $remote) {
+            Write-Log '拉取远程 hosts 源失败，仅使用内置候选' 'WARN'
+            return $map
+        }
+        foreach ($line in @($remote)) {
+            if ($line -match '^\s*(\d{1,3}(?:\.\d{1,3}){3})\s+([A-Za-z0-9][A-Za-z0-9.-]*)\s*$') {
+                $ip = $Matches[1]
+                $domain = $Matches[2].ToLowerInvariant()
+                if (-not $map.ContainsKey($domain)) {
+                    $map[$domain] = New-Object System.Collections.Generic.List[string]
+                }
+                if (-not $map[$domain].Contains($ip)) { $map[$domain].Add($ip) }
+            }
         }
     } catch {
-        Write-Log ('拉取远程候选池失败：{0}' -f $_.Exception.Message) 'WARN'
+        Write-Log ('拉取远程 hosts 源异常：{0}' -f $_.Exception.Message) 'WARN'
+    }
+    return $map
+}
+
+function Invoke-ProbePool {
+    # 并发执行 HEAD 探测：只有 curl 正常退出（完整收到响应头）且拿到合法状态码才算可用。
+    # 返回 hashtable：key = "domain|ip" -> @{ Success = bool; Ttfb = double }
+    param([object[]]$Probes, [int]$MaxParallel = 16)
+
+    $results = @{}
+    if (-not $Probes -or $Probes.Count -eq 0) { return $results }
+
+    $tempDir = Join-Path ([IO.Path]::GetTempPath()) ('ghopt-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+
+    $queue = New-Object System.Collections.Generic.Queue[object]
+    foreach ($probe in $Probes) { $queue.Enqueue($probe) }
+    $running = New-Object System.Collections.Generic.List[object]
+    $fileIndex = 0
+    $hardTimeoutSec = $ProbeTimeoutSec + 4
+
+    try {
+        while ($queue.Count -gt 0 -or $running.Count -gt 0) {
+            while ($queue.Count -gt 0 -and $running.Count -lt $MaxParallel) {
+                $probe = $queue.Dequeue()
+                $fileIndex++
+                $outFile = Join-Path $tempDir ('o{0}.txt' -f $fileIndex)
+                $errFile = Join-Path $tempDir ('e{0}.txt' -f $fileIndex)
+                try {
+                    $proc = Start-Process -FilePath 'curl.exe' -PassThru -NoNewWindow -RedirectStandardOutput $outFile -RedirectStandardError $errFile -ArgumentList @(
+                        '-sS', '-I', '-m', [string]$ProbeTimeoutSec, '--ssl-no-revoke',
+                        '--resolve', ('{0}:443:{1}' -f $probe.Domain, $probe.Ip),
+                        '-o', 'NUL', '-w', '%{http_code}|%{time_starttransfer}',
+                        ('https://{0}' -f $probe.Domain)
+                    ) -ErrorAction Stop
+                    $running.Add([pscustomobject]@{
+                        Process = $proc
+                        Probe   = $probe
+                        OutFile = $outFile
+                        ErrFile = $errFile
+                        Started = (Get-Date)
+                    })
+                } catch {
+                    $key = $probe.Domain + '|' + $probe.Ip
+                    $results[$key] = [pscustomobject]@{ Success = $false; Ttfb = 0.0 }
+                }
+            }
+
+            if ($running.Count -eq 0) { continue }
+            Start-Sleep -Milliseconds 25
+
+            for ($i = $running.Count - 1; $i -ge 0; $i--) {
+                $item = $running[$i]
+                $elapsed = ((Get-Date) - $item.Started).TotalSeconds
+                if (-not $item.Process.HasExited) {
+                    if ($elapsed -lt $hardTimeoutSec) { continue }
+                    try { $item.Process.Kill() } catch { }
+                    $key = $item.Probe.Domain + '|' + $item.Probe.Ip
+                    $results[$key] = [pscustomobject]@{ Success = $false; Ttfb = 0.0 }
+                    $running.RemoveAt($i)
+                    continue
+                }
+
+                $ok = $false
+                $ttfb = 0.0
+                $raw = ''
+                try { $raw = [IO.File]::ReadAllText($item.OutFile).Trim() } catch { }
+                # Start-Process -PassThru 非 -Wait 时 ExitCode 不可靠；
+                # curl 使用 -sS 失败时会把错误写入 stderr，成功时 stderr 为空，以此判定正常退出
+                $errText = ''
+                try { $errText = [IO.File]::ReadAllText($item.ErrFile).Trim() } catch { }
+                $parts = $raw.Split('|')
+                $code = 0
+                if ($errText.Length -eq 0 -and $parts.Count -eq 2 -and
+                    [int]::TryParse($parts[0], [ref]$code) -and
+                    [double]::TryParse($parts[1], [ref]$ttfb) -and
+                    $ttfb -gt 0) {
+                    if ($item.Probe.Strict) {
+                        # 核心域名必须返回 2xx/3xx，排除 400 等无效节点
+                        $ok = ($code -ge 200 -and $code -lt 400)
+                    } else {
+                        # 其余域名允许 403/404（如静态资源/S3 根路径），排除 400 和 5xx
+                        $ok = (($code -ge 200 -and $code -lt 400) -or $code -eq 403 -or $code -eq 404)
+                    }
+                }
+                $key = $item.Probe.Domain + '|' + $item.Probe.Ip
+                $results[$key] = [pscustomobject]@{ Success = $ok; Ttfb = $(if ($ok) { $ttfb } else { 0.0 }) }
+                $running.RemoveAt($i)
+            }
+        }
+    } finally {
+        foreach ($item in $running) {
+            try { if (-not $item.Process.HasExited) { $item.Process.Kill() } } catch { }
+        }
+        Remove-Item -Path $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    return $results
+}
+
+function Get-MetaWebCandidates {
+    # 从 GitHub 官方 meta 接口解析 web 入口候选：取 /32 单 IP 与 /28 网段基址
+    $list = New-Object System.Collections.Generic.List[string]
+    try {
+        $raw = & curl.exe -sS --compressed -m 8 --ssl-no-revoke $MetaApiUrl 2>$null
+        if ($LASTEXITCODE -ne 0 -or -not $raw) {
+            Write-Log '拉取 GitHub meta 失败，使用内置候选列表' 'WARN'
+            return $list
+        }
+        $json = (($raw -join [string][char]10) | ConvertFrom-Json)
+        foreach ($entry in @($json.web)) {
+            if ($entry -match '^(\d{1,3}(?:\.\d{1,3}){3})/(?:32|28)$') {
+                $ip = $Matches[1]
+                $addr = $null
+                if ([System.Net.IPAddress]::TryParse($ip, [ref]$addr) -and
+                    $addr.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+                    if (-not $list.Contains($ip)) { $list.Add($ip) }
+                }
+            }
+        }
+    } catch {
+        Write-Log ('解析 GitHub meta 失败：{0}' -f $_.Exception.Message) 'WARN'
+    }
+    return $list
+}
+
+function Get-ProbeStatistics {
+    # 探测策略：首轮全量并发筛选，后续轮次只复测当前 IP 和各域名首轮最快的前 ShortlistSize 个
+    # 返回 "domain|ip" -> 统计对象
+    param([hashtable]$CandidateMap, [string[]]$Domains, [hashtable]$CurrentIpMap = @{}, [string[]]$StrictDomains = @())
+
+    $stats = @{}
+    $allProbes = @()
+    foreach ($domain in $Domains) {
+        $isStrict = ($StrictDomains -contains $domain)
+        foreach ($ip in $CandidateMap[$domain]) {
+            $key = $domain + '|' + $ip
+            $stats[$key] = [pscustomobject]@{ Domain = $domain; Ip = $ip; Success = 0; Attempts = 0; SumTtfb = 0.0 }
+            $allProbes += [pscustomobject]@{ Domain = $domain; Ip = $ip; Key = $key; Strict = $isStrict }
+        }
+    }
+    if ($allProbes.Count -eq 0) { return $stats }
+
+    # 第一轮：全量候选并发探测
+    $roundResults = Invoke-ProbePool -Probes $allProbes -MaxParallel $MaxParallelProbes
+    foreach ($probe in $allProbes) {
+        $s = $stats[$probe.Key]
+        $s.Attempts++
+        $res = $roundResults[$probe.Key]
+        if ($res -and $res.Success) {
+            $s.Success++
+            $s.SumTtfb += $res.Ttfb
+        }
     }
 
-    return $list | Select-Object -Unique
+    if ($ProbeSamples -le 1) { return $stats }
+
+    # 生成复测名单：每个域名的当前 IP + 首轮最快的 ShortlistSize 个
+    $shortlist = New-Object System.Collections.Generic.List[object]
+    foreach ($domain in $Domains) {
+        $domainProbes = @($allProbes | Where-Object { $_.Domain -eq $domain })
+
+        $currentIp = $CurrentIpMap[$domain]
+        if ($currentIp) {
+            $currentProbe = $domainProbes | Where-Object { $_.Ip -eq $currentIp } | Select-Object -First 1
+            if ($currentProbe) { $shortlist.Add($currentProbe) }
+        }
+
+        $succeeded = @()
+        foreach ($probe in $domainProbes) {
+            $s = $stats[$probe.Key]
+            if ($s.Success -gt 0) {
+                $succeeded += [pscustomobject]@{ Probe = $probe; Avg = ($s.SumTtfb / $s.Success) }
+            }
+        }
+        $succeeded = @($succeeded | Sort-Object Avg | Select-Object -First $ShortlistSize)
+        foreach ($entry in $succeeded) {
+            if (-not $shortlist.Contains($entry.Probe)) { $shortlist.Add($entry.Probe) }
+        }
+    }
+
+    for ($round = 2; $round -le $ProbeSamples; $round++) {
+        $remainingRounds = $ProbeSamples - $round + 1
+        $batch = @()
+        foreach ($probe in $shortlist) {
+            $s = $stats[$probe.Key]
+            # 即使本轮及以后全部成功也达不到最少成功次数，提前淘汰
+            if (($s.Success + $remainingRounds) -lt $MinSuccess) { continue }
+            $batch += $probe
+        }
+        if ($batch.Count -eq 0) { break }
+
+        $roundResults = Invoke-ProbePool -Probes $batch -MaxParallel $MaxParallelProbes
+        foreach ($probe in $batch) {
+            $s = $stats[$probe.Key]
+            $s.Attempts++
+            $res = $roundResults[$probe.Key]
+            if ($res -and $res.Success) {
+                $s.Success++
+                $s.SumTtfb += $res.Ttfb
+            }
+        }
+    }
+    return $stats
+}
+
+function Select-BestIp {
+    # 选出该域名应写入的 IP：当前 IP 仍可用且新 IP 未明显更快时保留当前 IP
+    param([string]$Domain, [string[]]$Candidates, [hashtable]$Stats, [string]$CurrentIp)
+
+    $bestIp = $null
+    $bestAvg = [double]::MaxValue
+    $currentAvailable = $false
+    $currentAvg = [double]::MaxValue
+
+    foreach ($ip in $Candidates) {
+        $s = $Stats[$Domain + '|' + $ip]
+        if (-not $s -or $s.Success -lt $MinSuccess) { continue }
+        $avg = $s.SumTtfb / $s.Success
+        if ($ip -eq $CurrentIp) { $currentAvailable = $true; $currentAvg = $avg }
+        if ($avg -lt $bestAvg) { $bestAvg = $avg; $bestIp = $ip }
+    }
+    if (-not $bestIp) { return $null }
+
+    if ($currentAvailable -and $CurrentIp -ne $bestIp) {
+        if ($bestAvg -ge ($currentAvg * $SwitchImprovementRatio)) {
+            return [pscustomobject]@{ Ip = $CurrentIp; Avg = $currentAvg; KeptCurrent = $true }
+        }
+    }
+    return [pscustomobject]@{ Ip = $bestIp; Avg = $bestAvg; KeptCurrent = ($currentAvailable -and $CurrentIp -eq $bestIp) }
+}
+
+function Test-LineLevelHttpsBlock {
+    # 443 全部不通时，检查 80 端口是否可通，用于判断是否为线路级 HTTPS 阻断
+    param([string[]]$TestIps)
+    foreach ($ip in $TestIps) {
+        $raw = & curl.exe -sS -m 3 -o NUL --resolve ('github.com:80:{0}' -f $ip) -w '%{http_code}' 'http://github.com' 2>$null
+        if ($LASTEXITCODE -eq 0 -and (($raw -join '') -match '^[1-4]\d\d$')) { return $true }
+    }
+    return $false
 }
 
 function Update-HostsFile {
-    param([hashtable]$BestIpMap)
+    param([System.Collections.IDictionary]$BestIpMap)
+
+    $writtenDomains = @()
+    foreach ($key in $BestIpMap.Keys) { $writtenDomains += [string]$key }
+    if ($writtenDomains.Count -eq 0) { return }
 
     $content = [IO.File]::ReadAllText($HostsPath)
 
@@ -144,14 +497,14 @@ function Update-HostsFile {
     $blockPattern = '(?ms)^' + [regex]::Escape($MarkerBegin) + '.*?^' + [regex]::Escape($MarkerEnd) + '\r?\n?'
     $content = [regex]::Replace($content, $blockPattern, '')
 
-    # 清理散落在别处的同名映射，避免多条记录产生歧义
-    $domainPattern = ($Domains | ForEach-Object { [regex]::Escape($_) }) -join '|'
+    # 清理散落在别处的同名映射（如 GitHub520 块），避免多条记录产生歧义
+    $domainPattern = ($writtenDomains | ForEach-Object { [regex]::Escape($_) }) -join '|'
     $content = [regex]::Replace($content, '(?m)^(?!\s*#)\d{1,3}(?:\.\d{1,3}){3}\s+(?:' + $domainPattern + ')\s*$', '')
 
     $lines = New-Object System.Collections.Generic.List[string]
     $lines.Add($MarkerBegin)
-    foreach ($domain in $Domains) {
-        if ($BestIpMap.ContainsKey($domain)) { $lines.Add(('{0} {1}' -f $BestIpMap[$domain], $domain)) }
+    foreach ($domain in $writtenDomains) {
+        $lines.Add(('{0} {1}' -f $BestIpMap[$domain], $domain))
     }
     $lines.Add($MarkerEnd)
 
@@ -192,8 +545,11 @@ function Install-OptimizerTask {
         (New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) -RepetitionInterval (New-TimeSpan -Minutes $IntervalMinutes) -RepetitionDuration (New-TimeSpan -Days 3650))
     )
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 15)
-    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $triggers -Settings $settings -RunLevel Highest -Force | Out-Null
-    Write-Log ('计划任务已注册：{0}，每 {1} 分钟执行一次，登录时也会运行' -f $TaskName, $IntervalMinutes)
+    # 以 SYSTEM 在非交互会话中运行：即使 Windows 11 默认终端是 Windows Terminal，
+    # 也不会创建可见窗口，彻底避免每轮探测闪窗
+    $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $triggers -Settings $settings -Principal $principal -Force | Out-Null
+    Write-Log ('计划任务已注册：{0}，每 {1} 分钟执行一次，登录时也会运行（后台静默，无窗口）' -f $TaskName, $IntervalMinutes)
 }
 
 function Uninstall-OptimizerTask {
@@ -228,8 +584,8 @@ function Show-Usage {
     Write-Host '  0. 退出（关闭窗口不影响已开启的自动优选）'
     Write-Host ''
     Write-Host '【自动优选与重启】'
-    Write-Host ('  - 自动优选由 Windows 计划任务「{0}」执行，重启后依然有效，无需重新开启。' -f $TaskName)
-    Write-Host '  - 关闭自动优选用菜单 3；开机后需登录同一用户才会开始执行。'
+    Write-Host ('  - 自动优选由 Windows 计划任务「{0}」以 SYSTEM 在后台静默运行，不弹窗，重启后依然有效。' -f $TaskName)
+    Write-Host '  - 关闭自动优选用菜单 3；更新脚本后请重新选 2 开启，以应用最新的静默任务配置。'
     Write-Host ''
     Write-Host '【写入与还原】'
     Write-Host ('  - hosts：{0}' -f $HostsPath)
@@ -292,12 +648,17 @@ function Invoke-MenuAction {
 
 function Show-InteractiveMenu {
     while ($true) {
-        $taskExists = $null -ne (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)
+        $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+        $taskExists = $null -ne $task
+        $silentTask = $taskExists -and ($task.Principal.LogonType -eq 'ServiceAccount') -and ($task.Principal.UserId -match 'SYSTEM')
         $currentIp = Get-CurrentHostsIp -Domain 'github.com'
 
         Write-Host ''
         Write-Host '============ GitHub Hosts Optimizer ============'
-        Write-Host ('  自动优选：{0}' -f $(if ($taskExists) { '已开启（登录时 + 每 {0} 分钟）' -f $IntervalMinutes } else { '未开启' }))
+        Write-Host ('  自动优选：{0}' -f $(if ($taskExists) {
+            if ($silentTask) { '已开启（登录时 + 每 {0} 分钟，静默）' -f $IntervalMinutes }
+            else { '已开启（登录时 + 每 {0} 分钟，旧模式会闪窗，请选 2 重新开启）' -f $IntervalMinutes }
+        } else { '未开启' }))
         Write-Host ('  hosts 中 github.com：{0}' -f $(if ($currentIp) { $currentIp } else { '未写入' }))
         Write-Host '------------------------------------------------'
         Write-Host '  1. 立即优选并写入 hosts'
@@ -371,48 +732,122 @@ if ($Restore) {
 # 写 hosts 需要管理员；DryRun 只探测，普通权限即可
 if (-not $DryRun -and -not (Test-IsAdmin)) {
     Write-Host '需要管理员权限才能修改 hosts，正在提权...'
-    Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',('"{0}"' -f $ScriptPath)
+    Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',('"{0}"' -f $ScriptPath),'-Optimize'
     return
 }
 
 Write-Log '===== 开始探测 GitHub 候选 IP ====='
-$bestMap = @{}
-$hasAvailable = $false
 
+# 拉取 GitHub520 维护的完整域名列表，用于补充候选与覆盖其余 GitHub 域名
+$remoteMap = Get-RemoteHostsMap
+
+# 尝试从 GitHub 官方 meta 接口动态获取 web 入口候选；失败时使用内置兜底列表
+$metaCandidates = Get-MetaWebCandidates
+
+# 核心域名候选池：静态池 + 远程源 + 当前 hosts 已有 IP；
+# github.com 额外加入 GitHub 官方 meta 的 web 候选（/32 与 /28 基址），gist 维持小候选池
+$coreCandidates = @{}
+$coreCurrent = @{}
 foreach ($domain in $Domains) {
-    $candidates = Get-CandidateIps -Domain $domain
-    Write-Log ('{0}：候选 {1} 个' -f $domain, $candidates.Count)
+    $list = New-Object System.Collections.Generic.List[string]
+    foreach ($ip in $StaticCandidates) { if (-not $list.Contains($ip)) { $list.Add($ip) } }
+    if ($domain -eq 'github.com') {
+        foreach ($ip in $MetaFallbackCandidates) { if (-not $list.Contains($ip)) { $list.Add($ip) } }
+        foreach ($ip in $metaCandidates) { if (-not $list.Contains($ip)) { $list.Add($ip) } }
+    }
+    if ($remoteMap.ContainsKey($domain)) {
+        foreach ($ip in $remoteMap[$domain]) { if (-not $list.Contains($ip)) { $list.Add($ip) } }
+    }
+    $currentIp = Get-CurrentHostsIp -Domain $domain
+    $coreCurrent[$domain] = $currentIp
+    if ($currentIp -and -not $list.Contains($currentIp)) { $list.Add($currentIp) }
+    $coreCandidates[$domain] = $list
+}
 
-    $bestIp = $null
-    $bestTtfb = [double]::MaxValue
+$coreStats = Get-ProbeStatistics -CandidateMap $coreCandidates -Domains $Domains -CurrentIpMap $coreCurrent -StrictDomains $Domains
 
+$bestMap = New-Object System.Collections.Specialized.OrderedDictionary
+foreach ($domain in $Domains) {
+    $currentIp = $coreCurrent[$domain]
+    $candidates = @($coreCandidates[$domain])
+
+    $round1Available = @()
     foreach ($ip in $candidates) {
-        $ipBest = $null
-        for ($i = 1; $i -le $ProbeSamples; $i++) {
-            $ttfb = Test-IpEndpoint -Domain $domain -Ip $ip
-            if ($null -ne $ttfb -and ($null -eq $ipBest -or $ttfb -lt $ipBest)) { $ipBest = $ttfb }
+        $s = $coreStats[$domain + '|' + $ip]
+        if ($s.Success -ge 1) {
+            $round1Available += [pscustomobject]@{ Ip = $ip; Avg = ($s.SumTtfb / $s.Success) }
         }
-        if ($null -eq $ipBest) {
-            Write-Log ('  {0} 不可用' -f $ip) 'WARN'
-            continue
-        }
-        Write-Log ('  {0} 可用，首字节 {1:N2}s' -f $ip, $ipBest)
-        if ($ipBest -lt $bestTtfb) { $bestTtfb = $ipBest; $bestIp = $ip }
+    }
+    $round1Available = @($round1Available | Sort-Object Avg)
+    $shortlisted = [math]::Min($ShortlistSize, $round1Available.Count)
+    Write-Log ('{0}：候选 {1} 个，首轮可用 {2} 个，复测 {3} 个（共 {4} 轮）' -f $domain, $candidates.Count, $round1Available.Count, $shortlisted, $ProbeSamples)
+    if ($round1Available.Count -gt 0) {
+        $preview = ($round1Available | Select-Object -First 3 | ForEach-Object { '{0}({1:N2}s)' -f $_.Ip, $_.Avg }) -join '，'
+        Write-Log ('  首轮最快：{0}' -f $preview)
     }
 
-    if ($bestIp) {
-        $hasAvailable = $true
-        $bestMap[$domain] = $bestIp
-        Write-Log ('{0} 选中 {1}（{2:N2}s）' -f $domain, $bestIp, $bestTtfb)
+    $selected = Select-BestIp -Domain $domain -Candidates $candidates -Stats $coreStats -CurrentIp $currentIp
+    if ($selected) {
+        $bestMap[$domain] = $selected.Ip
+        if ($selected.KeptCurrent) {
+            Write-Log ('{0} 保留当前 IP {1}（{2:N2}s）' -f $domain, $selected.Ip, $selected.Avg)
+        } else {
+            Write-Log ('{0} 选中 {1}（{2:N2}s）' -f $domain, $selected.Ip, $selected.Avg)
+        }
     } else {
         Write-Log ('{0} 无可用 IP' -f $domain) 'WARN'
     }
 }
 
-if (-not $hasAvailable) {
-    Write-Log '所有候选均不可用，保持 hosts 现状不变' 'WARN'
+# github.com 完全不通时保持 hosts 现状不变，避免线路故障期间写入无效记录
+if (-not $bestMap.Contains('github.com')) {
+    Write-Log 'github.com 的 HTTPS 443 全部候选不可用，保持 hosts 现状不变' 'WARN'
+    $probeIps = @()
+    if ($coreCurrent['github.com']) { $probeIps += $coreCurrent['github.com'] }
+    if ($coreCandidates.ContainsKey('github.com')) {
+        $probeIps += @($coreCandidates['github.com'] | Select-Object -First 5)
+    }
+    if (Test-LineLevelHttpsBlock -TestIps $probeIps) {
+        Write-Log '检测到 github.com 的 HTTP 80 可通而 HTTPS 443 全部不通：疑似线路级 HTTPS 阻断，hosts 换 IP 无法解决，建议使用代理/加速器' 'WARN'
+    }
     Wait-BeforeExit
     exit 1
+}
+
+# 其余 GitHub 相关域名（来自远程 hosts 源）同样在本地探测，可用才写入
+$extraDomains = @()
+foreach ($domain in ($remoteMap.Keys | Sort-Object)) {
+    if ($Domains -notcontains $domain) { $extraDomains += $domain }
+}
+
+if ($extraDomains.Count -gt 0) {
+    $extraCandidates = @{}
+    $extraCurrent = @{}
+    foreach ($domain in $extraDomains) {
+        $list = New-Object System.Collections.Generic.List[string]
+        foreach ($ip in $remoteMap[$domain]) { if (-not $list.Contains($ip)) { $list.Add($ip) } }
+        $currentIp = Get-CurrentHostsIp -Domain $domain
+        $extraCurrent[$domain] = $currentIp
+        if ($currentIp -and -not $list.Contains($currentIp)) { $list.Add($currentIp) }
+        $extraCandidates[$domain] = $list
+    }
+
+    $extraStats = Get-ProbeStatistics -CandidateMap $extraCandidates -Domains $extraDomains -CurrentIpMap $extraCurrent -StrictDomains @()
+    $unavailableDomains = @()
+    foreach ($domain in $extraDomains) {
+        $currentIp = $extraCurrent[$domain]
+        $candidates = @($extraCandidates[$domain])
+        $selected = Select-BestIp -Domain $domain -Candidates $candidates -Stats $extraStats -CurrentIp $currentIp
+        if ($selected) {
+            $bestMap[$domain] = $selected.Ip
+        } else {
+            $unavailableDomains += $domain
+        }
+    }
+    if ($unavailableDomains.Count -gt 0) {
+        Write-Log ('其余域名中 {0} 个无可用 IP，未写入：{1}' -f $unavailableDomains.Count, ($unavailableDomains -join ', ')) 'WARN'
+    }
+    Write-Log ('其余域名：共 {0} 个，可用 {1} 个' -f $extraDomains.Count, ($extraDomains.Count - $unavailableDomains.Count))
 }
 
 if ($DryRun) {
@@ -425,7 +860,7 @@ if ($DryRun) {
 # 选出的 IP 与当前一致时跳过写入，减少无谓改动
 $changed = $false
 foreach ($domain in $bestMap.Keys) {
-    if ((Get-CurrentHostsIp -Domain $domain) -ne $bestMap[$domain]) { $changed = $true }
+    if ((Get-CurrentHostsIp -Domain $domain) -ne $bestMap[$domain]) { $changed = $true; break }
 }
 if (-not $changed) {
     Write-Log '当前 hosts 已是最优，无需修改'

@@ -573,9 +573,10 @@ function Show-Usage {
     Write-Host ''
     Write-Host '================ 使用说明 ================'
     Write-Host '功能：自动探测可用的 GitHub 节点，将首字节最快的 IP 写入系统 hosts。'
+    Write-Host '打开菜单时会弹出 UAC 提权，菜单内的操作无需再次确认。'
     Write-Host ''
     Write-Host '【菜单选项】'
-    Write-Host '  1. 立即优选并写入 hosts（需要管理员权限时自动弹出 UAC）'
+    Write-Host '  1. 立即优选并写入 hosts'
     Write-Host ('  2. 开启自动优选：注册计划任务，登录时和每 {0} 分钟自动执行' -f $IntervalMinutes)
     Write-Host '  3. 关闭自动优选：删除计划任务，已写入的 hosts 记录保留'
     Write-Host '  4. 还原 hosts：移除本工具写入的标记块并刷新 DNS'
@@ -704,6 +705,19 @@ function Show-InteractiveMenu {
 # ==================== 主流程 ====================
 # 无参数运行（双击 exe/ps1）默认进入交互菜单；计划任务始终带 -NoPause，不会进入菜单
 if ($Menu -or $PSBoundParameters.Count -eq 0) {
+    if (-not (Test-IsAdmin)) {
+        # 非管理员会话读不到 SYSTEM 计划任务，会把已开启误显示为未开启，菜单统一提权运行
+        try {
+            if ($IsPackagedExe) {
+                Start-Process $ScriptPath -Verb RunAs -ArgumentList '-Menu'
+            } else {
+                Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',('"{0}"' -f $ScriptPath),'-Menu'
+            }
+        } catch {
+            Write-Host ('提权失败或已取消：{0}' -f $_.Exception.Message) -ForegroundColor Yellow
+        }
+        return
+    }
     Show-InteractiveMenu
     return
 }

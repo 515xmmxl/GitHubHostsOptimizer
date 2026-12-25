@@ -213,9 +213,49 @@ function Wait-BeforeExit {
     Read-Host '按回车键退出'
 }
 
+function Show-Usage {
+    Write-Host ''
+    Write-Host '================ 使用说明 ================'
+    Write-Host '功能：自动探测可用的 GitHub 节点，将首字节最快的 IP 写入系统 hosts。'
+    Write-Host ''
+    Write-Host '【菜单选项】'
+    Write-Host '  1. 立即优选并写入 hosts（需要管理员权限时自动弹出 UAC）'
+    Write-Host ('  2. 开启自动优选：注册计划任务，登录时和每 {0} 分钟自动执行' -f $IntervalMinutes)
+    Write-Host '  3. 关闭自动优选：删除计划任务，已写入的 hosts 记录保留'
+    Write-Host '  4. 还原 hosts：移除本工具写入的标记块并刷新 DNS'
+    Write-Host '  5. 仅检测，不修改 hosts'
+    Write-Host '  6. 查看使用说明'
+    Write-Host '  0. 退出（关闭窗口不影响已开启的自动优选）'
+    Write-Host ''
+    Write-Host '【自动优选与重启】'
+    Write-Host ('  - 自动优选由 Windows 计划任务「{0}」执行，重启后依然有效，无需重新开启。' -f $TaskName)
+    Write-Host '  - 关闭自动优选用菜单 3；开机后需登录同一用户才会开始执行。'
+    Write-Host ''
+    Write-Host '【写入与还原】'
+    Write-Host ('  - hosts：{0}' -f $HostsPath)
+    Write-Host '  - 记录集中在 # BEGIN/END GITHUB-OPTIMIZER 标记块内，写入前自动备份 hosts.optimizer-bak。'
+    Write-Host ('  - 日志目录：{0}' -f $LogDir)
+    Write-Host ''
+    Write-Host '【常见问题】'
+    Write-Host '  - gist.github.com 提示无可用 IP 通常是网络侧 HTTPS 阻断，hosts 无法解决，脚本会自动跳过。'
+    Write-Host '  - 杀毒软件可能误报打包生成的 exe，可改用 OptimizerMenu.cmd / ps1 或添加信任。'
+    Write-Host '  - GitHub520、SwitchHosts 等工具会重写 hosts，与本工具请二选一。'
+    Write-Host ''
+    Write-Host '【命令行参数】'
+    Write-Host '  -Optimize 立即执行一次   -DryRun 仅检测不修改   -Menu 打开菜单'
+    Write-Host '  -Install 开启自动优选   -Uninstall 关闭自动优选  -Restore 还原 hosts'
+    Write-Host '  -NoPause 执行完不等待按键（供计划任务调用）'
+    Write-Host '=========================================='
+}
+
 function Invoke-MenuAction {
     # 返回 $true 表示操作在当前窗口完成，需要暂停后回菜单；$false 表示已提权到独立窗口执行
     param([string]$Action)
+
+    if ($Action -eq 'usage') {
+        Show-Usage
+        return $true
+    }
 
     if ($Action -eq 'dryrun') {
         & $ScriptPath -DryRun -NoPause
@@ -265,6 +305,7 @@ function Show-InteractiveMenu {
         Write-Host '  3. 关闭自动优选'
         Write-Host '  4. 还原 hosts（移除本工具写入的记录）'
         Write-Host '  5. 仅检测，不修改 hosts'
+        Write-Host '  6. 查看使用说明'
         Write-Host '  0. 退出'
 
         $choice = Read-Host '请输入序号'
@@ -278,6 +319,7 @@ function Show-InteractiveMenu {
             '3' { 'uninstall' }
             '4' { 'restore' }
             '5' { 'dryrun' }
+            '6' { 'usage' }
         }
         if (-not $action) {
             Write-Host '无效序号，请重新输入' -ForegroundColor Yellow

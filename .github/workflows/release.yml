@@ -130,6 +130,9 @@ jobs:
       # 可选镜像：配置 GITEE_TOKEN 与仓库变量 GITEE_OWNER 后自动同步安装包到 Gitee Release
       # 同步失败不影响已创建的 GitHub Release；未配置时自动跳过
       - name: 同步 Release 到 Gitee
+        id: gitee-sync
+        # Gitee 仅作国内镜像：个别网络失败不让整个 GitHub 发布标红
+        continue-on-error: true
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -150,6 +153,14 @@ jobs:
           $tag = $env:TAG
           $api = "https://gitee.com/api/v5/repos/$owner/$repo"
 
+          # 海外 runner 到 Gitee 偶发连接重置（curl 35/56），全部请求带重试
+          $curlArgs = @("-sS", "-f", "--retry", "5", "--retry-all-errors", "--retry-delay", "5", "--connect-timeout", "30")
+
+          function Get-GiteeAttachmentNames($apiBase, $relId, $token) {
+            $list = @(curl.exe @curlArgs --max-time 60 "$apiBase/releases/$relId/attach_files?access_token=$token&per_page=100" | ConvertFrom-Json)
+            return @($list | ForEach-Object { if ($_.name) { $_.name } else { $_.file } })
+          }
+
           # 复用 GitHub Release 的标题与说明，保证两端内容一致
           $releaseRaw = gh release view $tag --json "name,body" | Out-String
           if ($LASTEXITCODE -ne 0) { throw "读取 GitHub Release 信息失败" }
@@ -159,7 +170,7 @@ jobs:
 
           # 查找同 tag Release，不存在则创建；已存在时复用，便于失败重试
           $releaseId = $null
-          $releases = @(curl.exe -sS -f "$api/releases?access_token=$($env:GITEE_TOKEN)&per_page=100" | ConvertFrom-Json)
+          $releases = @(curl.exe @curlArgs --max-time 60 "$api/releases?access_token=$($env:GITEE_TOKEN)&per_page=100" | ConvertFrom-Json)
           foreach ($r in $releases) {
             if ($r.tag_name -eq $tag) { $releaseId = $r.id; break }
           }
@@ -172,14 +183,13 @@ jobs:
               "target_commitish=$([uri]::EscapeDataString($branch))",
               "prerelease=false"
             ) -join "&"
-            $created = curl.exe -sS -f -X POST "$api/releases" -d $form | ConvertFrom-Json
+            $created = curl.exe @curlArgs --max-time 60 -X POST "$api/releases" -d $form | ConvertFrom-Json
             if ($LASTEXITCODE -ne 0 -or -not $created.id) { throw "创建 Gitee Release 失败，请检查 GITEE_TOKEN 权限与仓库是否存在" }
             $releaseId = $created.id
           }
 
           # 拉取 GitHub Release 全部附件并上传到 Gitee，已存在则跳过
-          $existing = @(curl.exe -sS -f "$api/releases/$releaseId/attach_files?access_token=$($env:GITEE_TOKEN)&per_page=100" | ConvertFrom-Json)
-          $existingNames = @($existing | ForEach-Object { $_.name })
+          $existingNames = Get-GiteeAttachmentNames $api $releaseId $env:GITEE_TOKEN
           New-Item -ItemType Directory -Force -Path gitee-assets | Out-Null
           gh release download $tag --dir gitee-assets --clobber
           if ($LASTEXITCODE -ne 0) { throw "下载 GitHub Release 附件失败" }
@@ -188,8 +198,22 @@ jobs:
               Write-Host "Gitee 附件已存在，跳过：$($file.Name)"
               continue
             }
-            curl.exe -sS -f -X POST "$api/releases/$releaseId/attach_files" -F "access_token=$($env:GITEE_TOKEN)" -F "file=@$($file.FullName);filename=$($file.Name)" | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "上传 Gitee 附件失败：$($file.Name)" }
+            curl.exe @curlArgs --max-time 300 -X POST "$api/releases/$releaseId/attach_files" -F "access_token=$($env:GITEE_TOKEN)" -F "file=@$($file.FullName);filename=$($file.Name)" | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+              # 连接重置时服务端可能已收完文件：确认一次，避免重复上传同名附件
+              Start-Sleep -Seconds 5
+              if ((Get-GiteeAttachmentNames $api $releaseId $env:GITEE_TOKEN) -contains $file.Name) {
+                Write-Host "Gitee 附件重试确认已存在：$($file.Name)"
+                continue
+              }
+              throw "上传 Gitee 附件失败：$($file.Name)"
+            }
             Write-Host "已上传 Gitee 附件：$($file.Name)"
           }
           Write-Host "Gitee Release：https://gitee.com/$owner/$repo/releases/tag/$tag"
+
+      - name: Gitee 镜像同步结果
+        if: ${{ steps.gitee-sync.outcome == 'failure' }}
+        shell: pwsh
+        run: |
+          Write-Host "::warning::Gitee 镜像同步未完成（GitHub 发布不受影响），请到 Gitee Release 页面手动补全附件"

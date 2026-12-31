@@ -17,6 +17,8 @@
     直接执行一次优选并写入 hosts（无参数运行时默认显示交互菜单）
 .PARAMETER Menu
     显示交互式编号菜单（普通用户双击 OptimizerMenu.cmd 使用）
+.PARAMETER QuickCheck
+    轻量健康检查：仅验证当前 github.com IP，不可用时触发完整优选（供健康检查计划任务使用）
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File optimize-github-hosts.ps1 -DryRun
 .EXAMPLE
@@ -31,6 +33,7 @@ param(
     [switch]$Restore,
     [switch]$Optimize,
     [switch]$Menu,
+    [switch]$QuickCheck,
     [switch]$NoPause
 )
 
@@ -193,10 +196,14 @@ $MetaFallbackCandidates = @(
 # 计划任务执行间隔（分钟）；每轮均完整探测，5 分钟可及时发现 IP 失效
 $IntervalMinutes = 5
 
+# 健康检查任务间隔（分钟）；仅验证当前 github.com IP，失效时立即触发完整探测
+$HealthCheckIntervalMinutes = 1
+
 $HostsPath   = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
 $MarkerBegin = '# BEGIN GITHUB-OPTIMIZER'
 $MarkerEnd   = '# END GITHUB-OPTIMIZER'
 $TaskName    = 'GitHubHostsOptimizer'
+$HealthCheckTaskName = 'GitHubHostsOptimizerHealth'
 
 # 兼容脚本与打包 exe 两种形态：exe 下 $PSCommandPath 指向临时解压路径，
 # 必须改用进程主模块路径，否则注册的计划任务会指向不存在的文件
@@ -525,6 +532,34 @@ function Select-BestIp {
     return [pscustomobject]@{ Ip = $best.Ip; Avg = $best.Avg; KeptCurrent = ($current.Ip -eq $best.Ip) }
 }
 
+function Invoke-QuickCheck {
+    # 仅验证当前 github.com IP：可用则静默结束，不可用或未写入时触发完整优选任务
+    $hostsDoc = Read-HostsDocument
+    $currentIp = Get-CurrentHostsIp -Domain 'github.com' -Content $hostsDoc.Content
+    if ($currentIp) {
+        $quickCandidates = @{ 'github.com' = @($currentIp) }
+        $quickStats = Get-ProbeStatistics -CandidateMap $quickCandidates -Domains @('github.com') -CurrentIpMap @{ 'github.com' = $currentIp } -StrictDomains @('github.com')
+        $quickResult = $quickStats['github.com|' + $currentIp]
+        if ($quickResult -and $quickResult.Success -ge $MinSuccess) { return }
+    }
+
+    # 完整探测正在运行或最近 2 分钟内刚执行过则不再重复触发，避免故障期间每分钟堆积探测
+    $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if (-not $task -or $task.State -eq 'Running') { return }
+    $taskInfo = Get-ScheduledTaskInfo -TaskName $TaskName -ErrorAction SilentlyContinue
+    if ($taskInfo -and $taskInfo.LastRunTime) {
+        $elapsedMinutes = ((Get-Date) - $taskInfo.LastRunTime).TotalMinutes
+        if ($elapsedMinutes -ge 0 -and $elapsedMinutes -lt 2) { return }
+    }
+
+    Write-Log ('健康检查：当前 github.com IP {0} 不可用，触发完整探测' -f $(if ($currentIp) { $currentIp } else { '未写入' })) 'WARN'
+    try {
+        Start-ScheduledTask -TaskName $TaskName
+    } catch {
+        Write-Log ('健康检查触发计划任务失败：{0}' -f $_.Exception.Message) 'WARN'
+    }
+}
+
 function Test-LineLevelHttpsBlock {
     # 443 全部不通时，检查 80 端口是否可通，用于判断是否为线路级 HTTPS 阻断
     param([string[]]$TestIps)
@@ -641,13 +676,17 @@ function Remove-OptimizerBlock {
     ipconfig /flushdns | Out-Null
 }
 
-function Install-OptimizerTask {
+function New-OptimizerTaskAction {
     # exe 形态直接调用自身；脚本形态通过 powershell.exe 执行
+    param([string]$SwitchArgs)
     if ($IsPackagedExe) {
-        $action = New-ScheduledTaskAction -Execute $ScriptPath -Argument '-NoPause'
-    } else {
-        $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -NoPause' -f $ScriptPath)
+        return New-ScheduledTaskAction -Execute $ScriptPath -Argument $SwitchArgs
     }
+    return New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" {1}' -f $ScriptPath, $SwitchArgs)
+}
+
+function Install-OptimizerTask {
+    $action = New-OptimizerTaskAction -SwitchArgs '-NoPause'
     $triggers = @(
         (New-ScheduledTaskTrigger -AtLogOn),
         (New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) -RepetitionInterval (New-TimeSpan -Minutes $IntervalMinutes) -RepetitionDuration (New-TimeSpan -Days 3650))
@@ -656,16 +695,26 @@ function Install-OptimizerTask {
     # 以 SYSTEM 在非交互会话中运行：即使 Windows 11 默认终端是 Windows Terminal，
     # 也不会创建可见窗口，彻底避免每轮探测闪窗
     $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+
+    $healthAction = New-OptimizerTaskAction -SwitchArgs '-QuickCheck -NoPause'
+    $healthTriggers = @(
+        (New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) -RepetitionInterval (New-TimeSpan -Minutes $HealthCheckIntervalMinutes) -RepetitionDuration (New-TimeSpan -Days 3650))
+    )
+    $healthSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
+
     Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $triggers -Settings $settings -Principal $principal -Force | Out-Null
-    Write-Log ('计划任务已注册：{0}，每 {1} 分钟执行一次，登录时也会运行（后台静默，无窗口）' -f $TaskName, $IntervalMinutes)
+    Register-ScheduledTask -TaskName $HealthCheckTaskName -Action $healthAction -Trigger $healthTriggers -Settings $healthSettings -Principal $principal -Force | Out-Null
+    Write-Log ('计划任务已注册：{0}（登录时 + 每 {1} 分钟完整探测）和 {2}（每 {3} 分钟健康检查），后台静默、无窗口' -f $TaskName, $IntervalMinutes, $HealthCheckTaskName, $HealthCheckIntervalMinutes)
 }
 
 function Uninstall-OptimizerTask {
-    if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
-        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
-        Write-Log ('计划任务已删除：{0}' -f $TaskName)
-    } else {
-        Write-Log '计划任务不存在，无需删除' 'WARN'
+    foreach ($name in @($TaskName, $HealthCheckTaskName)) {
+        if (Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue) {
+            Unregister-ScheduledTask -TaskName $name -Confirm:$false
+            Write-Log ('计划任务已删除：{0}' -f $name)
+        } else {
+            Write-Log ('计划任务不存在，无需删除：{0}' -f $name) 'WARN'
+        }
     }
 }
 
@@ -685,7 +734,7 @@ function Show-Usage {
     Write-Host ''
     Write-Host '【菜单选项】'
     Write-Host '  1. 立即优选并写入 hosts'
-    Write-Host ('  2. 开启自动优选：注册计划任务，登录时和每 {0} 分钟自动执行' -f $IntervalMinutes)
+    Write-Host ('  2. 开启自动优选：注册完整探测和健康检查计划任务（每 {0} 分钟）' -f $IntervalMinutes)
     Write-Host '  3. 关闭自动优选：删除计划任务，已写入的 hosts 记录保留'
     Write-Host '  4. 还原 hosts：移除本工具写入的标记块并刷新 DNS'
     Write-Host '  5. 仅检测，不修改 hosts'
@@ -694,6 +743,7 @@ function Show-Usage {
     Write-Host ''
     Write-Host '【自动优选与重启】'
     Write-Host ('  - 自动优选由 Windows 计划任务「{0}」以 SYSTEM 在后台静默运行，不弹窗，重启后依然有效。' -f $TaskName)
+    Write-Host ('  - 健康检查任务「{0}」每 {1} 分钟验证当前 github.com IP，失效时立即触发完整探测。' -f $HealthCheckTaskName, $HealthCheckIntervalMinutes)
     Write-Host '  - 关闭自动优选用菜单 3；更新脚本后请重新选 2 开启，以应用最新的静默任务配置。'
     Write-Host ''
     Write-Host '【写入与还原】'
@@ -759,14 +809,17 @@ function Show-InteractiveMenu {
     while ($true) {
         $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
         $taskExists = $null -ne $task
+        $healthTask = Get-ScheduledTask -TaskName $HealthCheckTaskName -ErrorAction SilentlyContinue
+        $healthTaskExists = $null -ne $healthTask
         $silentTask = $taskExists -and ($task.Principal.LogonType -eq 'ServiceAccount') -and ($task.Principal.UserId -match 'SYSTEM')
+        $taskConfigOk = $silentTask -and $healthTaskExists
         $currentIp = Get-CurrentHostsIp -Domain 'github.com'
 
         Write-Host ''
         Write-Host '============ GitHub Hosts Optimizer ============'
         Write-Host ('  自动优选：{0}' -f $(if ($taskExists) {
-            if ($silentTask) { '已开启（登录时 + 每 {0} 分钟，静默）' -f $IntervalMinutes }
-            else { '已开启（登录时 + 每 {0} 分钟，旧模式会闪窗，请选 2 重新开启）' -f $IntervalMinutes }
+            if ($taskConfigOk) { '已开启（登录时 + 每 {0} 分钟，静默；健康检查每 {1} 分钟）' -f $IntervalMinutes, $HealthCheckIntervalMinutes }
+            else { '已开启（旧配置缺少健康检查或会闪窗，请选 2 重新开启）' }
         } else { '未开启' }))
         Write-Host ('  hosts 中 github.com：{0}' -f $(if ($currentIp) { $currentIp } else { '未写入' }))
         Write-Host '------------------------------------------------'
@@ -811,6 +864,12 @@ function Show-InteractiveMenu {
 }
 
 # ==================== 主流程 ====================
+if ($QuickCheck) {
+    Invoke-QuickCheck
+    Wait-BeforeExit
+    exit 0
+}
+
 # 无参数运行（双击 exe/ps1）默认进入交互菜单；计划任务始终带 -NoPause，不会进入菜单
 if ($Menu -or $PSBoundParameters.Count -eq 0) {
     if (-not (Test-IsAdmin)) {
@@ -937,6 +996,31 @@ if (-not $bestMap.Contains('github.com')) {
     }
     Wait-BeforeExit
     exit 1
+}
+
+# 核心域名选好后先写入 hosts，避免 github.com 恢复等待其余域名探测完成
+if (-not $DryRun) {
+    $coreChanged = $false
+    foreach ($domain in $bestMap.Keys) {
+        if ((Get-CurrentHostsIp -Domain $domain -Content $hostsDoc.Content) -ne $bestMap[$domain]) { $coreChanged = $true; break }
+    }
+    if ($coreChanged) {
+        try {
+            $earlyMap = New-Object System.Collections.Specialized.OrderedDictionary
+            foreach ($domain in $Domains) {
+                if ($bestMap.Contains($domain)) { $earlyMap[$domain] = $bestMap[$domain] }
+            }
+            foreach ($domain in ($existingBlockEntries.Keys | Sort-Object)) {
+                if ($Domains -notcontains $domain) { $earlyMap[$domain] = $existingBlockEntries[$domain] }
+            }
+            $earlyDoc = Read-HostsDocument
+            Update-HostsFile -BestIpMap $earlyMap -HostsDocument $earlyDoc
+            ipconfig /flushdns | Out-Null
+            Write-Log '核心域名已先写入 hosts 并刷新 DNS，继续探测其余域名'
+        } catch {
+            Write-Log ('核心域名提前写入失败：{0}' -f $_.Exception.Message) 'WARN'
+        }
+    }
 }
 
 # 其余 GitHub 相关域名（远程源 + 当前 hosts 标记块中已写入的域名，远程源异常时保留既有映射）

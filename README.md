@@ -9,12 +9,12 @@ Windows 下自动优选 GitHub 访问 IP 的小工具。原理是定时探测一
 ## 功能特点
 
 - **真实可用性探测**：并发发送 HTTPS HEAD 请求，要求 curl 正常退出；`github.com` / `gist.github.com` 只接受 2xx/3xx，排除返回 400 的无效边缘节点，其余域名允许 403/404（如静态资源/S3 根路径），拒绝 400 和 5xx。
-- **大候选池 + 多轮采样防误判**：`github.com` 从 GitHub 官方 `meta` 的 web 列表扩充候选（内置 111 个 `/32` 与 `/28` 基址兜底，运行时再尝试动态补充）；首轮全量并发筛选，只对当前 IP 和各域名首轮最快的前 12 个复测 2 轮，至少 2 轮成功才视为可用。
-- **保留稳定 IP**：当前 hosts 中的 IP 仍可用且没有候选快 30% 以上时保持不变，避免频繁切换。
-- **完整域名覆盖**：`gist.github.com` 维持小候选池（原 10 个节点），其余 GitHub 域名（api、assets、avatars 等）从 GitHub520 的 hosts 源获取并一并本地探测后写入。
+- **大候选池 + 多轮采样防误判**：`github.com` 从 GitHub 官方 `meta` 的 web 列表扩充候选（内置 111 个 `/32` 与 `/28` 基址兜底，运行时再尝试动态补充）；首轮全量并发筛选，只对当前 IP 和各域名首轮最快的前 12 个复测 2 轮；若某域名没有全轮成功的稳定候选，会补测其余首轮成功候选，避免漏掉可用 IP。
+- **稳定优先与保留**：全轮成功的稳定候选优先；当前 IP 不稳定时直接切换到稳定候选；同稳定性下当前 IP 未落后 30% 以上时保持不变，减少切换抖动。
+- **完整域名覆盖与容错**：`gist.github.com` 维持小候选池（原 10 个节点），其余 GitHub 域名（api、assets、avatars 等）从 GitHub520 的 hosts 源获取并一并本地探测后写入；远程源拉取带重试，失败或缺失时保留 hosts 标记块中已有的域名与 IP，不会清空既有映射。
 - **安全兜底**：github.com 的所有候选都不可用时保持 hosts 现状不变，不会把文件改坏；若检测到 80 端口可通而 443 全部不通，会提示线路级 HTTPS 阻断。
-- **幂等写入**：所有记录集中在固定标记块内，重复执行结果一致，可一键移除。
-- **自动定时与快速通道**：可注册计划任务，每 5 分钟自动执行一次；当前 hosts 中的 `github.com` IP 验证可用时走快速通道，仅验证当前 IP 即结束，每 60 分钟或当前 IP 失效时再做全量探测；任务以 `SYSTEM` 在非交互会话中运行，后台静默，不弹窗。
+- **幂等原子写入**：所有记录集中在固定标记块内，重复执行结果一致，可一键移除；写入采用临时文件原子替换，避免中途中断损坏 hosts。
+- **自动定时**：可注册计划任务，每 5 分钟自动执行一次完整探测；执行超时 30 分钟，失败后 1 分钟重试最多 2 次；任务以 `SYSTEM` 在非交互会话中运行，后台静默，不弹窗。
 
 ## 环境要求
 
@@ -78,19 +78,17 @@ exe 与 ps1 用法完全一致，把命令里的脚本路径换成 `GitHubHostsO
 
 ## 工作原理
 
-1. 组装候选：`github.com` 使用静态小池 + 内置 meta 兜底列表 + 运行时从 `https://api.github.com/meta`（压缩传输，失败不影响）补充的 web 候选 `/32`、`/28` 基址 + 远程 hosts 源 + 当前 hosts 中的 IP；`gist.github.com` 仅使用静态小池 + 远程源 + 当前 IP；其余 GitHub 相关域名来自 `https://raw.hellogithub.com/hosts`（GitHub520），并保留当前 hosts 中已有 IP 作为候选。
+1. 组装候选：`github.com` 使用静态小池 + 内置 meta 兜底列表 + 运行时从 `https://api.github.com/meta`（压缩传输，失败不影响）补充的 web 候选 `/32`、`/28` 基址 + 远程 hosts 源 + 当前 hosts 中的 IP；`gist.github.com` 仅使用静态小池 + 远程源 + 当前 IP；其余 GitHub 相关域名来自 `https://raw.hellogithub.com/hosts`（GitHub520，失败最多尝试 3 次），并合并当前 hosts 标记块中已写入的域名与 IP 作为候选兜底。
 2. 首轮全量探测：对每个候选通过 `--resolve` 强制指定 IP 发起 HTTPS HEAD 请求，要求 curl 正常退出（无 stderr 错误）且状态码合法（核心域名 2xx/3xx；其他域名 2xx/3xx/403/404）。
-3. 复测筛选：第 2、3 轮只复测当前 hosts IP 和每个域名首轮最快的前 12 个候选，至少成功 2 轮才视为可用，按成功样本的平均首字节时间排序。
-4. 选择与保留：当前 hosts 中的 IP 仍可用且新候选没有快 30% 以上时保留当前 IP，否则切换到最快的可用 IP；其余域名本轮全部探测失败时保留 hosts 中上次写入的 IP，避免反复改写；与当前 hosts 标记块比对无变化则跳过写入。github.com 全部候选不可用时不改 hosts，并检测是否为 HTTP 80 可通但 HTTPS 443 全部不通的线路级阻断。
-5. 写入 hosts 的固定标记块，并执行 `ipconfig /flushdns`：
+3. 复测筛选：第 2、3 轮复测当前 hosts IP 和每个域名首轮最快的前 12 个候选；若某域名没有全轮成功的稳定候选，补测其余首轮成功候选。至少成功 2 轮才视为可用，全轮成功视为稳定候选。
+4. 选择与保留：稳定候选优先，当前 IP 不稳定时切换到稳定候选；同稳定性下当前 IP 未落后新候选 30% 以上时保留当前 IP，否则切换到更优候选；其余域名本轮全部探测失败时保留 hosts 中上次写入的 IP，避免反复改写；与当前 hosts 标记块比对无变化则跳过写入。github.com 全部候选不可用时不改 hosts，并检测是否为 HTTP 80 可通但 HTTPS 443 全部不通的线路级阻断。
+5. 通过同目录临时文件原子写入 hosts 的固定标记块（写入前自动备份），并执行 `ipconfig /flushdns`：
 
 ```
 # BEGIN GITHUB-OPTIMIZER
 20.247.166.64 github.com
 # END GITHUB-OPTIMIZER
 ```
-
-全量探测完成后会记录时间；后续计划任务若发现当前 `github.com` IP 仍可用且距上次全量未超过 `$FullProbeIntervalMinutes`，只做一次快速验证后直接退出，不改写 hosts。
 
 ## 文件与路径
 
@@ -100,7 +98,6 @@ exe 与 ps1 用法完全一致，把命令里的脚本路径换成 `GitHubHostsO
 | `OptimizerMenu.cmd` | 双击入口，带菜单运行主脚本 |
 | `GitHubHostsOptimizer.exe` | 打包版，脚本与菜单已内嵌（由 GitHub Actions 构建） |
 | `logs\optimizer-日期.log` | 运行日志，按天生成 |
-| `logs\last-full-probe.txt` | 上次全量探测时间（快速通道判断是否到期） |
 | `C:\Windows\System32\drivers\etc\hosts.optimizer-bak` | 每次写入 hosts 前的自动备份 |
 
 ## 配置调整
@@ -117,11 +114,10 @@ exe 与 ps1 用法完全一致，把命令里的脚本路径换成 `GitHubHostsO
 | `$ProbeTimeoutSec` | 单 IP 探测超时（秒） | 6 |
 | `$ProbeSamples` | 探测总轮数（首轮全量 + 后续复测） | 3 |
 | `$MinSuccess` | 判定可用所需的最少成功轮数 | 2 |
-| `$ShortlistSize` | 每个域名进入复测的候选数量（另加当前 IP） | 12 |
-| `$SwitchImprovementRatio` | 新 IP 需快于当前 IP 的比例才切换（0.7 = 快 30%） | 0.7 |
+| `$ShortlistSize` | 每个域名首轮后优先复测的候选数量（另加当前 IP；无稳定候选时补测其余成功候选） | 12 |
+| `$SwitchImprovementRatio` | 同稳定性下新 IP 需快于当前 IP 的比例才切换（0.7 = 快 30%） | 0.7 |
 | `$MaxParallelProbes` | 并发探测进程上限 | 32 |
 | `$IntervalMinutes` | 计划任务执行间隔（分钟） | 5 |
-| `$FullProbeIntervalMinutes` | 快速通道下强制全量探测的间隔（分钟） | 60 |
 
 如果某台机器上发现某些 IP 长期不可用，可以把它从 `$StaticCandidates` 里删掉，减少无谓等待。
 

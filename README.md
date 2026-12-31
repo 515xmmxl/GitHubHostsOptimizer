@@ -14,7 +14,7 @@ Windows 下自动优选 GitHub 访问 IP 的小工具。原理是定时探测一
 - **完整域名覆盖**：`gist.github.com` 维持小候选池（原 10 个节点），其余 GitHub 域名（api、assets、avatars 等）从 GitHub520 的 hosts 源获取并一并本地探测后写入。
 - **安全兜底**：github.com 的所有候选都不可用时保持 hosts 现状不变，不会把文件改坏；若检测到 80 端口可通而 443 全部不通，会提示线路级 HTTPS 阻断。
 - **幂等写入**：所有记录集中在固定标记块内，重复执行结果一致，可一键移除。
-- **自动定时**：可注册计划任务，每 5 分钟自动执行一次（并发探测，一轮通常在数秒到数十秒内完成）；任务以 `SYSTEM` 在非交互会话中运行，后台静默，不弹窗。
+- **自动定时与快速通道**：可注册计划任务，每 5 分钟自动执行一次；当前 hosts 中的 `github.com` IP 验证可用时走快速通道，仅验证当前 IP 即结束，每 60 分钟或当前 IP 失效时再做全量探测；任务以 `SYSTEM` 在非交互会话中运行，后台静默，不弹窗。
 
 ## 环境要求
 
@@ -81,7 +81,7 @@ exe 与 ps1 用法完全一致，把命令里的脚本路径换成 `GitHubHostsO
 1. 组装候选：`github.com` 使用静态小池 + 内置 meta 兜底列表 + 运行时从 `https://api.github.com/meta`（压缩传输，失败不影响）补充的 web 候选 `/32`、`/28` 基址 + 远程 hosts 源 + 当前 hosts 中的 IP；`gist.github.com` 仅使用静态小池 + 远程源 + 当前 IP；其余 GitHub 相关域名来自 `https://raw.hellogithub.com/hosts`（GitHub520），并保留当前 hosts 中已有 IP 作为候选。
 2. 首轮全量探测：对每个候选通过 `--resolve` 强制指定 IP 发起 HTTPS HEAD 请求，要求 curl 正常退出（无 stderr 错误）且状态码合法（核心域名 2xx/3xx；其他域名 2xx/3xx/403/404）。
 3. 复测筛选：第 2、3 轮只复测当前 hosts IP 和每个域名首轮最快的前 12 个候选，至少成功 2 轮才视为可用，按成功样本的平均首字节时间排序。
-4. 选择与保留：当前 hosts 中的 IP 仍可用且新候选没有快 30% 以上时保留当前 IP，否则切换到最快的可用 IP；与当前 hosts 比对无变化则跳过写入。github.com 全部候选不可用时不改 hosts，并检测是否为 HTTP 80 可通但 HTTPS 443 全部不通的线路级阻断。
+4. 选择与保留：当前 hosts 中的 IP 仍可用且新候选没有快 30% 以上时保留当前 IP，否则切换到最快的可用 IP；其余域名本轮全部探测失败时保留 hosts 中上次写入的 IP，避免反复改写；与当前 hosts 标记块比对无变化则跳过写入。github.com 全部候选不可用时不改 hosts，并检测是否为 HTTP 80 可通但 HTTPS 443 全部不通的线路级阻断。
 5. 写入 hosts 的固定标记块，并执行 `ipconfig /flushdns`：
 
 ```
@@ -89,6 +89,8 @@ exe 与 ps1 用法完全一致，把命令里的脚本路径换成 `GitHubHostsO
 20.247.166.64 github.com
 # END GITHUB-OPTIMIZER
 ```
+
+全量探测完成后会记录时间；后续计划任务若发现当前 `github.com` IP 仍可用且距上次全量未超过 `$FullProbeIntervalMinutes`，只做一次快速验证后直接退出，不改写 hosts。
 
 ## 文件与路径
 
@@ -98,6 +100,7 @@ exe 与 ps1 用法完全一致，把命令里的脚本路径换成 `GitHubHostsO
 | `OptimizerMenu.cmd` | 双击入口，带菜单运行主脚本 |
 | `GitHubHostsOptimizer.exe` | 打包版，脚本与菜单已内嵌（由 GitHub Actions 构建） |
 | `logs\optimizer-日期.log` | 运行日志，按天生成 |
+| `logs\last-full-probe.txt` | 上次全量探测时间（快速通道判断是否到期） |
 | `C:\Windows\System32\drivers\etc\hosts.optimizer-bak` | 每次写入 hosts 前的自动备份 |
 
 ## 配置调整
@@ -118,6 +121,7 @@ exe 与 ps1 用法完全一致，把命令里的脚本路径换成 `GitHubHostsO
 | `$SwitchImprovementRatio` | 新 IP 需快于当前 IP 的比例才切换（0.7 = 快 30%） | 0.7 |
 | `$MaxParallelProbes` | 并发探测进程上限 | 32 |
 | `$IntervalMinutes` | 计划任务执行间隔（分钟） | 5 |
+| `$FullProbeIntervalMinutes` | 快速通道下强制全量探测的间隔（分钟） | 60 |
 
 如果某台机器上发现某些 IP 长期不可用，可以把它从 `$StaticCandidates` 里删掉，减少无谓等待。
 

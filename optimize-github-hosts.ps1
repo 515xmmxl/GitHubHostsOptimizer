@@ -193,6 +193,9 @@ $MetaFallbackCandidates = @(
 # 计划任务执行间隔（分钟）；探测已并行化，5 分钟可及时发现 IP 失效
 $IntervalMinutes = 5
 
+# 快速通道：当前 github.com IP 可用时跳过全量探测，超过该分钟数后强制全量扫描一次
+$FullProbeIntervalMinutes = 60
+
 $HostsPath   = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
 $MarkerBegin = '# BEGIN GITHUB-OPTIMIZER'
 $MarkerEnd   = '# END GITHUB-OPTIMIZER'
@@ -207,6 +210,9 @@ $ScriptPath    = if ($IsPackagedExe) { $processPath } else { $PSCommandPath }
 # exe 形态下 $PSScriptRoot 为空，日志目录必须基于可执行文件所在目录
 $LogDir = Join-Path (Split-Path $ScriptPath -Parent) 'logs'
 
+# 记录上次全量探测时间，供快速通道判断是否到期
+$StatePath = Join-Path $LogDir 'last-full-probe.txt'
+
 # ==================== 函数 ====================
 function Write-Log {
     param([string]$Message, [string]$Level = 'INFO')
@@ -220,6 +226,21 @@ function Test-IsAdmin {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = New-Object Security.Principal.WindowsPrincipal $identity
     return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Get-LastFullProbeTime {
+    try {
+        if (Test-Path $StatePath) {
+            $ticks = [long]::Parse(([IO.File]::ReadAllText($StatePath)).Trim())
+            if ($ticks -gt 0 -and $ticks -le [DateTime]::MaxValue.Ticks) { return [DateTime]::new($ticks) }
+        }
+    } catch { }
+    return $null
+}
+
+function Set-LastFullProbeTime {
+    if (-not (Test-Path $LogDir)) { New-Item -ItemType Directory -Path $LogDir -Force | Out-Null }
+    [IO.File]::WriteAllText($StatePath, [string](Get-Date).Ticks)
 }
 
 function Get-RemoteHostsMap {
@@ -484,14 +505,52 @@ function Test-LineLevelHttpsBlock {
     return $false
 }
 
-function Update-HostsFile {
+function Get-OptimizerBlockText {
     param([System.Collections.IDictionary]$BestIpMap)
+    $lines = New-Object System.Collections.Generic.List[string]
+    $lines.Add($MarkerBegin)
+    foreach ($domain in $BestIpMap.Keys) {
+        $lines.Add(('{0} {1}' -f $BestIpMap[$domain], $domain))
+    }
+    $lines.Add($MarkerEnd)
+    return ($lines -join "`r`n")
+}
+
+function Read-HostsDocument {
+    # 识别 hosts 编码（带 BOM 的 UTF-8/UTF-16、无 BOM 的严格 UTF-8、系统 ANSI），
+    # 写回时沿用同一编码，避免破坏文件中已有的中文注释
+    $bytes = [IO.File]::ReadAllBytes($HostsPath)
+    $offset = 0
+    $encoding = $null
+    if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+        $encoding = New-Object -TypeName System.Text.UTF8Encoding -ArgumentList $true
+        $offset = 3
+    } elseif ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) {
+        $encoding = New-Object -TypeName System.Text.UnicodeEncoding -ArgumentList @($false, $true)
+        $offset = 2
+    } else {
+        try {
+            $strictUtf8 = New-Object -TypeName System.Text.UTF8Encoding -ArgumentList @($false, $true)
+            [void]$strictUtf8.GetString($bytes)
+            $encoding = New-Object -TypeName System.Text.UTF8Encoding -ArgumentList $false
+        } catch {
+            $encoding = [System.Text.Encoding]::Default
+        }
+    }
+    return [pscustomobject]@{
+        Content  = $encoding.GetString($bytes, $offset, $bytes.Length - $offset)
+        Encoding = $encoding
+    }
+}
+
+function Update-HostsFile {
+    param([System.Collections.IDictionary]$BestIpMap, [pscustomobject]$HostsDocument)
 
     $writtenDomains = @()
     foreach ($key in $BestIpMap.Keys) { $writtenDomains += [string]$key }
     if ($writtenDomains.Count -eq 0) { return }
 
-    $content = [IO.File]::ReadAllText($HostsPath)
+    $content = $HostsDocument.Content
 
     # 移除旧的标记块，保证幂等
     $blockPattern = '(?ms)^' + [regex]::Escape($MarkerBegin) + '.*?^' + [regex]::Escape($MarkerEnd) + '\r?\n?'
@@ -501,31 +560,25 @@ function Update-HostsFile {
     $domainPattern = ($writtenDomains | ForEach-Object { [regex]::Escape($_) }) -join '|'
     $content = [regex]::Replace($content, '(?m)^(?!\s*#)\d{1,3}(?:\.\d{1,3}){3}\s+(?:' + $domainPattern + ')\s*$', '')
 
-    $lines = New-Object System.Collections.Generic.List[string]
-    $lines.Add($MarkerBegin)
-    foreach ($domain in $writtenDomains) {
-        $lines.Add(('{0} {1}' -f $BestIpMap[$domain], $domain))
-    }
-    $lines.Add($MarkerEnd)
-
-    $newContent = $content.TrimEnd() + "`r`n`r`n" + ($lines -join "`r`n") + "`r`n"
+    $newContent = $content.TrimEnd() + "`r`n`r`n" + (Get-OptimizerBlockText -BestIpMap $BestIpMap) + "`r`n"
     Copy-Item $HostsPath ($HostsPath + '.optimizer-bak') -Force
-    [IO.File]::WriteAllText($HostsPath, $newContent, (New-Object System.Text.ASCIIEncoding))
+    [IO.File]::WriteAllText($HostsPath, $newContent, $HostsDocument.Encoding)
 }
 
 function Get-CurrentHostsIp {
-    param([string]$Domain)
-    $content = [IO.File]::ReadAllText($HostsPath)
-    $m = [regex]::Match($content, '(?m)^(?!\s*#)\d{1,3}(?:\.\d{1,3}){3}\s+' + [regex]::Escape($Domain) + '\s*$')
+    param([string]$Domain, [string]$Content)
+    if ($null -eq $Content) { $Content = (Read-HostsDocument).Content }
+    $m = [regex]::Match($Content, '(?m)^(?!\s*#)\d{1,3}(?:\.\d{1,3}){3}\s+' + [regex]::Escape($Domain) + '\s*$')
     if (-not $m.Success) { return $null }
     return ($m.Value -split '\s+')[0]
 }
 
 function Remove-OptimizerBlock {
-    $content = [IO.File]::ReadAllText($HostsPath)
+    $hostsDoc = Read-HostsDocument
+    $content = $hostsDoc.Content
     $blockPattern = '(?ms)^' + [regex]::Escape($MarkerBegin) + '.*?^' + [regex]::Escape($MarkerEnd) + '\r?\n?'
     if ([regex]::IsMatch($content, $blockPattern)) {
-        [IO.File]::WriteAllText($HostsPath, [regex]::Replace($content, $blockPattern, ''), (New-Object System.Text.ASCIIEncoding))
+        [IO.File]::WriteAllText($HostsPath, [regex]::Replace($content, $blockPattern, ''), $hostsDoc.Encoding)
         Write-Log '已移除 hosts 中的优选标记块'
     } else {
         Write-Log 'hosts 中没有优选标记块，无需还原' 'WARN'
@@ -752,6 +805,27 @@ if (-not $DryRun -and -not (Test-IsAdmin)) {
 
 Write-Log '===== 开始探测 GitHub 候选 IP ====='
 
+$hostsDoc = Read-HostsDocument
+
+# 快速通道：计划任务运行（不带 -Optimize）且当前 github.com IP 仍可用、距上次全量探测未到期时，
+# 只验证当前 IP 后直接结束，跳过全量候选探测与 hosts 写入；手动 -Optimize 始终执行全量探测
+if (-not $DryRun -and -not $Optimize) {
+    $currentGithubIp = Get-CurrentHostsIp -Domain 'github.com' -Content $hostsDoc.Content
+    $lastFullProbe = Get-LastFullProbeTime
+    $elapsedMinutes = if ($lastFullProbe) { ((Get-Date) - $lastFullProbe).TotalMinutes } else { [double]::MaxValue }
+    if ($currentGithubIp -and $elapsedMinutes -ge 0 -and $elapsedMinutes -lt $FullProbeIntervalMinutes) {
+        $quickCandidates = @{ 'github.com' = @($currentGithubIp) }
+        $quickStats = Get-ProbeStatistics -CandidateMap $quickCandidates -Domains @('github.com') -CurrentIpMap @{ 'github.com' = $currentGithubIp } -StrictDomains @('github.com')
+        $quickResult = $quickStats['github.com|' + $currentGithubIp]
+        if ($quickResult -and $quickResult.Success -ge $MinSuccess) {
+            Write-Log ('快速通道：当前 github.com IP {0} 可用，跳过全量探测（距上次全量 {1:N0} 分钟，每 {2} 分钟全量一次）' -f $currentGithubIp, $elapsedMinutes, $FullProbeIntervalMinutes)
+            Wait-BeforeExit
+            exit 0
+        }
+        Write-Log ('快速通道：当前 github.com IP {0} 不可用，开始全量探测' -f $currentGithubIp) 'WARN'
+    }
+}
+
 # 拉取 GitHub520 维护的完整域名列表，用于补充候选与覆盖其余 GitHub 域名
 $remoteMap = Get-RemoteHostsMap
 
@@ -772,7 +846,7 @@ foreach ($domain in $Domains) {
     if ($remoteMap.ContainsKey($domain)) {
         foreach ($ip in $remoteMap[$domain]) { if (-not $list.Contains($ip)) { $list.Add($ip) } }
     }
-    $currentIp = Get-CurrentHostsIp -Domain $domain
+    $currentIp = Get-CurrentHostsIp -Domain $domain -Content $hostsDoc.Content
     $coreCurrent[$domain] = $currentIp
     if ($currentIp -and -not $list.Contains($currentIp)) { $list.Add($currentIp) }
     $coreCandidates[$domain] = $list
@@ -840,7 +914,7 @@ if ($extraDomains.Count -gt 0) {
     foreach ($domain in $extraDomains) {
         $list = New-Object System.Collections.Generic.List[string]
         foreach ($ip in $remoteMap[$domain]) { if (-not $list.Contains($ip)) { $list.Add($ip) } }
-        $currentIp = Get-CurrentHostsIp -Domain $domain
+        $currentIp = Get-CurrentHostsIp -Domain $domain -Content $hostsDoc.Content
         $extraCurrent[$domain] = $currentIp
         if ($currentIp -and -not $list.Contains($currentIp)) { $list.Add($currentIp) }
         $extraCandidates[$domain] = $list
@@ -848,20 +922,28 @@ if ($extraDomains.Count -gt 0) {
 
     $extraStats = Get-ProbeStatistics -CandidateMap $extraCandidates -Domains $extraDomains -CurrentIpMap $extraCurrent -StrictDomains @()
     $unavailableDomains = @()
+    $keptDomains = @()
     foreach ($domain in $extraDomains) {
         $currentIp = $extraCurrent[$domain]
         $candidates = @($extraCandidates[$domain])
         $selected = Select-BestIp -Domain $domain -Candidates $candidates -Stats $extraStats -CurrentIp $currentIp
         if ($selected) {
             $bestMap[$domain] = $selected.Ip
+        } elseif ($currentIp) {
+            # 本轮全部探测失败时保留 hosts 中上次的 IP，避免随网络波动反复改写
+            $bestMap[$domain] = $currentIp
+            $keptDomains += $domain
         } else {
             $unavailableDomains += $domain
         }
     }
+    if ($keptDomains.Count -gt 0) {
+        Write-Log ('其余域名中 {0} 个本轮不可用，保留旧 IP：{1}' -f $keptDomains.Count, ($keptDomains -join ', '))
+    }
     if ($unavailableDomains.Count -gt 0) {
         Write-Log ('其余域名中 {0} 个无可用 IP，未写入：{1}' -f $unavailableDomains.Count, ($unavailableDomains -join ', ')) 'WARN'
     }
-    Write-Log ('其余域名：共 {0} 个，可用 {1} 个' -f $extraDomains.Count, ($extraDomains.Count - $unavailableDomains.Count))
+    Write-Log ('其余域名：共 {0} 个，探测可用 {1} 个，保留旧 IP {2} 个' -f $extraDomains.Count, ($extraDomains.Count - $keptDomains.Count - $unavailableDomains.Count), $keptDomains.Count)
 }
 
 if ($DryRun) {
@@ -871,18 +953,22 @@ if ($DryRun) {
     exit 0
 }
 
-# 选出的 IP 与当前一致时跳过写入，减少无谓改动
-$changed = $false
-foreach ($domain in $bestMap.Keys) {
-    if ((Get-CurrentHostsIp -Domain $domain) -ne $bestMap[$domain]) { $changed = $true; break }
-}
-if (-not $changed) {
+# 探测可能持续较久，写入前重新读取 hosts，避免覆盖探测期间其他工具或用户的修改
+$hostsDoc = Read-HostsDocument
+
+# 目标标记块与 hosts 中现有标记块完全一致时跳过写入，减少无谓改动
+$expectedBlock = ((Get-OptimizerBlockText -BestIpMap $bestMap) -replace "`r`n", "`n").Trim()
+$blockMatch = [regex]::Match($hostsDoc.Content, '(?ms)^' + [regex]::Escape($MarkerBegin) + '.*?^' + [regex]::Escape($MarkerEnd) + '[ \t]*\r?$')
+$currentBlock = if ($blockMatch.Success) { ($blockMatch.Value -replace "`r`n", "`n").Trim() } else { '' }
+if ($currentBlock -eq $expectedBlock) {
+    Set-LastFullProbeTime
     Write-Log '当前 hosts 已是最优，无需修改'
     Wait-BeforeExit
     exit 0
 }
 
-Update-HostsFile -BestIpMap $bestMap
+Update-HostsFile -BestIpMap $bestMap -HostsDocument $hostsDoc
 ipconfig /flushdns | Out-Null
+Set-LastFullProbeTime
 Write-Log 'hosts 已更新并刷新 DNS'
 Wait-BeforeExit
